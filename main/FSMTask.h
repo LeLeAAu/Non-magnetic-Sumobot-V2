@@ -3,5 +3,5 @@
 #include "Config.h"
 
 void TaskFSMCode(void * pvParameters);
-void enterState(RobotState newState);
+bool enterState(RobotState newState);
 

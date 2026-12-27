@@ -2,25 +2,60 @@
 #include "MotorControl.h"
 #include <Arduino.h>
 
-void setMotors(int leftSpeed, int rightSpeed) {
+void setMotors(int leftSpeed, int rightSpeed, bool bypassRamp) {
     // Ràng buộc giới hạn an toàn
     leftSpeed = constrain(leftSpeed, -PWM_MAX, PWM_MAX);
     rightSpeed = constrain(rightSpeed, -PWM_MAX, PWM_MAX);
 
-    // Các biến static để ghi nhớ trạng thái giữa các vòng lặp
-    static int last_left_sign = 0;   // 1: Tiến, -1: Lùi, 0: Dừng
+    // Các biến static để ghi nhớ trạng thái Deadtime giữa các vòng lặp
+    static int last_left_sign = 0;   // 1: Tiến, -1: Lùi, 0: Đã dừng đủ lâu
     static int last_right_sign = 0;
     static uint32_t left_deadtime_start = 0;
     static uint32_t right_deadtime_start = 0;
+    static uint32_t left_zero_start = 0;
+    static uint32_t right_zero_start = 0;
     static bool left_in_deadtime = false;
     static bool right_in_deadtime = false;
 
-    const uint32_t DEADTIME_MS = 12; // 30ms delay theo yêu cầu
+    const uint32_t DEADTIME_MS = 12; // 12ms bảo vệ cầu H BTS7960 khi đảo chiều gắt
     uint32_t current_time = millis();
 
-    // 1. Lấy dấu của lệnh yêu cầu hiện tại
-    int req_left_sign = (leftSpeed > 0) ? 1 : ((leftSpeed < 0) ? -1 : 0);
-    int req_right_sign = (rightSpeed > 0) ? 1 : ((rightSpeed < 0) ? -1 : 0);
+    // 1 & 2. XỬ LÝ DEADTIME KHI ĐẢO CHIỀU GẮT (+ <-> -)
+    auto applyDeadtime = [&](int speed, int &last_sign, uint32_t &deadtime_start,
+                             uint32_t &zero_start, bool &in_deadtime) -> int {
+        int req_sign = (speed > 0) ? 1 : ((speed < 0) ? -1 : 0);
+
+        if (in_deadtime) {
+            if (current_time - deadtime_start < DEADTIME_MS) {
+                return 0;
+            }
+            in_deadtime = false;
+            last_sign = req_sign;
+            zero_start = (req_sign == 0) ? current_time : 0;
+            return speed;
+        }
+
+        if (req_sign == 0) {
+            if (zero_start == 0) zero_start = current_time;
+            if (current_time - zero_start >= DEADTIME_MS) {
+                last_sign = 0;
+            }
+            return 0;
+        }
+
+        zero_start = 0;
+        if (last_sign != 0 && req_sign != last_sign) {
+            in_deadtime = true;
+            deadtime_start = current_time;
+            return 0;
+        }
+
+        last_sign = req_sign;
+        return speed;
+    };
+
+    leftSpeed = applyDeadtime(leftSpeed, last_left_sign, left_deadtime_start, left_zero_start, left_in_deadtime);
+    rightSpeed = applyDeadtime(rightSpeed, last_right_sign, right_deadtime_start, right_zero_start, right_in_deadtime);
 
     // 3. THUẬT TOÁN TRACTION CONTROL (VUỐT GA CHỐNG TRƯỢT TIRE SLIP)
     static int current_pwm_L = 0;
@@ -50,9 +85,11 @@ void setMotors(int leftSpeed, int rightSpeed) {
         return target; 
     };
 
-    // Áp dụng bộ lọc cho tín hiệu đã qua xử lý Deadtime
-    leftSpeed = smartRamp(leftSpeed, current_pwm_L, max_step);
-    rightSpeed = smartRamp(rightSpeed, current_pwm_R, max_step);
+    // Áp dụng bộ lọc cho tín hiệu đã qua xử lý Deadtime (trừ khi đang chích xung Kickstart)
+    if (!bypassRamp) {
+        leftSpeed = smartRamp(leftSpeed, current_pwm_L, max_step);
+        rightSpeed = smartRamp(rightSpeed, current_pwm_R, max_step);
+    }
 
     // Cập nhật bộ nhớ cho vòng lặp sau
     current_pwm_L = leftSpeed;
@@ -97,8 +134,9 @@ void driveBot(int leftSpeed, int rightSpeed) {
     const int KICK_PWM = 220;
 
     uint32_t elapsed_in_state = millis() - state_start_time;
+    bool kickstart_active = false;
 
-    // Chỉ can thiệp nếu FSM đang ở trong giai đoạn 30ms đầu tiên của 1 State mới
+    // Chỉ can thiệp nếu FSM đang ở trong giai đoạn KICKSTART_MS đầu tiên của 1 State mới
     if (elapsed_in_state < KICKSTART_MS) {
         
         // XỬ LÝ MOTOR TRÁI
@@ -106,18 +144,22 @@ void driveBot(int leftSpeed, int rightSpeed) {
         if (abs(leftSpeed) > 0 && abs(leftSpeed) < SLOW_TURN_THRESHOLD) {
             // Giữ nguyên chiều (dấu), chỉ bơm áp lên KICK_PWM
             leftSpeed = (leftSpeed > 0) ? KICK_PWM : -KICK_PWM;
+            kickstart_active = true;
         }
 
         // XỬ LÝ MOTOR PHẢI
         if (abs(rightSpeed) > 0 && abs(rightSpeed) < SLOW_TURN_THRESHOLD) {
             rightSpeed = (rightSpeed > 0) ? KICK_PWM : -KICK_PWM;
+            kickstart_active = true;
         }
     }
 
-    // Sau khi lọc xong, đẩy xuống tầng dưới
-    setMotors(leftSpeed, rightSpeed);
+    // Sau khi lọc xong, đẩy xuống tầng dưới (bỏ qua ramp khi đang kickstart để xung mồi có tác dụng)
+    setMotors(leftSpeed, rightSpeed, kickstart_active);
 
-    int fsm_last_pwm = (leftSpeed + rightSpeed) / 2;
+    int clamped_L = constrain(leftSpeed, -PWM_MAX, PWM_MAX);
+    int clamped_R = constrain(rightSpeed, -PWM_MAX, PWM_MAX);
+    int16_t fsm_last_pwm = (int16_t)((clamped_L + clamped_R) / 2);
 
     active_pwm.store(fsm_last_pwm);
 }

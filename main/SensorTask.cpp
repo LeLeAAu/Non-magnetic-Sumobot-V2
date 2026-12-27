@@ -20,8 +20,14 @@
 
 static uint8_t tx_packet[260];
 
-// Lịch sử cảm biến
-static uint16_t dist_history[5][3];
+// Lịch sử cảm biến (khởi tạo 8190 = ngoài tầm để tránh median trả về 0mm lúc mới boot)
+static uint16_t dist_history[5][3] = {
+    {8190, 8190, 8190},
+    {8190, 8190, 8190},
+    {8190, 8190, 8190},
+    {8190, 8190, 8190},
+    {8190, 8190, 8190}
+};
 static uint8_t dist_idx[5] = {0, 0, 0, 0, 0};
 
 // HÀM PHỤ TRỢ
@@ -58,6 +64,8 @@ void TaskSensorCode(void * pvParameters) {
     static uint8_t spike_count[5] = {0, 0, 0, 0, 0};
     static bool condition_flank_met = false;
     static uint32_t last_kinematic_time = 0;
+    static uint32_t last_any_tof_time = 0;
+    static uint32_t last_vx_time = 0;
     uint32_t last_health_check = millis();
     uint8_t sensor_error_count = 0;
     uint16_t last_tcrt_vals[5] = {0, 0, 0, 0, 0};
@@ -67,14 +75,16 @@ void TaskSensorCode(void * pvParameters) {
 
     for(;;) {
         uint32_t current_time = millis();
+        bool should_notify_fsm = false;
 
-        // Xác định xem FSM đang đọc buffer nào, ta sẽ viết vào buffer còn lại
-        uint8_t write_index = 1 - read_index.load(); 
+        // Xác định buffer FSM đang đọc và buffer ghi mới
+        uint8_t current_read = read_index.load();
+        uint8_t write_index = 1 - current_read;
 
-        // Lấy lại dữ liệu cũ của chính buffer đó làm nền tảng tính toán tiếp
-        SystemData tempData = sysBuffer[write_index]; 
+        // Copy từ buffer MỚI NHẤT (current_read) để không bị lặp lại dữ liệu cũ 2 chu kỳ trước
+        SystemData tempData = sysBuffer[current_read]; 
 
-        // Đọc trực tiếp giá trị PWM từ Core 1 gửi sang thông qua biến Atomic riêng biệt
+        // Đọc trực tiếp giá trị PWM có dấu từ Core 1 gửi sang thông qua biến Atomic riêng biệt
         tempData.current_PWM = active_pwm.load();
 #if !SIMULATION_MODE
         static float real_v_e = 0.0f;
@@ -166,48 +176,47 @@ void TaskSensorCode(void * pvParameters) {
                 d = 8190.0;
             }
 
-        // TÍNH TOÁN ĐỘNG HỌC CHU KÌ ~40ms
-            float dt_kinematic = (current_time - last_kinematic_time) / 1000.0;
-            
-            if (dt_kinematic >= 0.040) { 
-                // TÍCH PHÂN VẬN TỐC TỪ IMU
-                static float estimated_vx = 0.0f;
-                // Đổi gia tốc từ G sang mm/s^2 (1G ~ 9810 mm/s^2)
-                float accel_mm_s2 = tempData.accelX * 9810.0f;
-                
-                // Hệ số 0.92 giúp xả trôi dạt về 0 nhanh chóng khi xe đứng yên
-                // Tránh việc vận tốc ảo tích tụ theo thời gian
-                estimated_vx = (estimated_vx * 0.92f) + (accel_mm_s2 * dt_kinematic);
-                tempData.imu_v_x = estimated_vx;
+        // TÍNH TOÁN ĐỘNG HỌC (chống chia 0 và chống nhiễu khi 5 ToF trả dữ liệu lệch pha)
+            last_any_tof_time = current_time;
+            if (last_kinematic_time == 0) {
+                last_kinematic_time = current_time;
+                prev_d = d;
             }
-            
-            static uint32_t fast_trigger_time = 0; 
+            float dt_kinematic = (current_time - last_kinematic_time) / 1000.0f;
 
-            if (!tempData.isTargetLost && prev_d < 8190.0) {
-                float delta_d = d - prev_d;
-                // Lọc Deadband: trừ khử nhiễu rung lắc
-                if (fabsf(delta_d) <= V_DEADBAND_MM) delta_d = 0.0;
+            static uint32_t fast_trigger_time = 0;
 
-                float v_raw = -delta_d / dt_kinematic; // Vận tốc tương đối: Âm -> đang ra xa; Dương -> đang tiếp cận
+            if (!tempData.isTargetLost && prev_d < 8190.0f) {
+                // Chỉ lấy đạo hàm vận tốc khi đã đủ tối thiểu 25ms kể từ mẫu trước
+                if (dt_kinematic >= 0.025f) {
+                    float delta_d = d - prev_d;
+                    // Lọc Deadband: trừ khử nhiễu rung lắc
+                    if (fabsf(delta_d) <= V_DEADBAND_MM) delta_d = 0.0f;
 
-                // Bộ lọc Expotential Moving Average EMA
-                real_v_e = (V_EMA_ALPHA * v_raw) + ((1.0 - V_EMA_ALPHA) * real_v_e);
+                    float v_raw = -delta_d / dt_kinematic; // Vận tốc tương đối: Âm -> đang ra xa; Dương -> đang tiếp cận
 
-                // Phân loại nhịp độ trận đấu với Timer chốt trạng thái 0.5s
-                if (real_v_e > 450.0) { 
-                    real_closingFast = true; // Địch đang lao nhanh
-                    fast_trigger_time = current_time; // Chốt mốc thời gian bật true
-                } 
-                else if (real_v_e < 350.0) {
-                    // Chỉ cho phép hạ cờ false nếu đã giữ true được ít nhất 500ms
-                    if (current_time - fast_trigger_time >= 500) {
-                        real_closingFast = false;
+                    // Bộ lọc Exponential Moving Average (EMA)
+                    real_v_e = (V_EMA_ALPHA * v_raw) + ((1.0f - V_EMA_ALPHA) * real_v_e);
+
+                    // Phân loại nhịp độ trận đấu với Timer chốt trạng thái 0.5s
+                    if (real_v_e > 450.0f) {
+                        real_closingFast = true; // Địch đang lao nhanh
+                        fast_trigger_time = current_time; // Chốt mốc thời gian bật true
+                    } else if (real_v_e < 350.0f) {
+                        // Chỉ cho phép hạ cờ false nếu đã giữ true được ít nhất 500ms
+                        if (current_time - fast_trigger_time >= 500) {
+                            real_closingFast = false;
+                        }
                     }
+                    prev_d = d;
+                    last_kinematic_time = current_time;
                 }
             } else {
-                real_v_e = 0.0;
+                real_v_e = 0.0f;
                 real_closingFast = false;
-                fast_trigger_time = 0; 
+                fast_trigger_time = 0;
+                prev_d = d;
+                last_kinematic_time = current_time;
             }
             
             // Tính toán Intercept Point để tạt sườn
@@ -225,16 +234,13 @@ void TaskSensorCode(void * pvParameters) {
             real_t_enemy = (real_v_e < 5.0) ? 9999.0 : (R_SIDE / real_v_e);
             if (d <= DIST_CLOSE || tempData.isTargetLost) {
                 condition_flank_met = false; // Quá gần, không kịp tạt nữa
-            } else { // Mếu đến được điểm sườn nhanh hơn địch lao tới ngã 3 + khoảng T_MARGIN an toàn
+            } else { // Nếu đến được điểm sườn nhanh hơn địch lao tới ngã 3 + khoảng T_MARGIN an toàn
                 condition_flank_met = ((real_t_robot + T_MARGIN) < real_t_enemy);
             }
-
-            prev_d = d;
-            last_kinematic_time = current_time;
         }
-    else if (current_time - last_kinematic_time > 150) { 
+    else if (last_any_tof_time != 0 && (current_time - last_any_tof_time > 150)) { 
         // Reset Kinematics nếu ToF mù quá lâu
-        real_v_e = 0.0;
+        real_v_e = 0.0f;
         real_closingFast = false;
         tempData.isTargetLost = true;
     }
@@ -269,6 +275,7 @@ void TaskSensorCode(void * pvParameters) {
         tempData.accelX = myIMU.readFloatAccelX();
         tempData.accelY = myIMU.readFloatAccelY();
         tempData.accelZ = -myIMU.readFloatAccelZ();
+        float gyroZ = myIMU.readFloatGyroZ();
         
         if (tempData.accelX != 0.0f || tempData.accelY != 0.0f || tempData.accelZ != 0.0f) {
             last_imu_time = current_time;
@@ -288,7 +295,31 @@ void TaskSensorCode(void * pvParameters) {
                 tempData.accelX = 0.0f;
                 tempData.accelY = 0.0f;
                 tempData.accelZ = 0.0f;
+                gyroZ = 0.0f;
             }
+        }
+
+        // Tích phân Yaw từ Gyro Z (phục vụ STATE_DEF_REAR_GUARD đo góc xoay 180 độ)
+        float dt_yaw = (current_time - last_yaw_time) / 1000.0f;
+        last_yaw_time = current_time;
+        if (dt_yaw > 0.0f && dt_yaw <= 0.1f && fabsf(gyroZ) > 1.5f) {
+            tempData.yaw += gyroZ * dt_yaw;
+        }
+
+        // Tích phân vận tốc tuyến tính imu_v_x từ accelX mới đọc mỗi ~40ms
+        if (last_vx_time == 0) last_vx_time = current_time;
+        float dt_vx = (current_time - last_vx_time) / 1000.0f;
+        if (dt_vx >= 0.040f) {
+            static float estimated_vx = 0.0f;
+            if (dt_vx <= 0.25f) {
+                // Đổi gia tốc từ G sang mm/s^2 (1G ~ 9810 mm/s^2), hệ số 0.92 xả trôi về 0 khi đứng yên
+                float accel_mm_s2 = tempData.accelX * 9810.0f;
+                estimated_vx = (estimated_vx * 0.92f) + (accel_mm_s2 * dt_vx);
+            } else {
+                estimated_vx = 0.0f;
+            }
+            tempData.imu_v_x = estimated_vx;
+            last_vx_time = current_time;
         }
 
         // Tính góc nghiêng Euler từ Vector gia tốc trọng trường G
@@ -347,9 +378,6 @@ void TaskSensorCode(void * pvParameters) {
             else tempData.edgeDetect = true;
         }
 
-        static uint32_t last_edge_time = 0;
-        if (tempData.edgeDetect) last_edge_time = current_time;
-
         // Phân tích trạng thái vật lí / tranh chấp
         // Ràng buộc vật lý: Chỉ đang bế địch nếu TCRT bị che VÀ d0 phải sát mặt (< DIST_CLOSE) hoặc mù/chỉ lên trời (> DIST_BLIND)
         bool is_tcrt_triggered = (tcrt_detect_val <= TCRT_LIFT_TH);
@@ -361,14 +389,9 @@ void TaskSensorCode(void * pvParameters) {
         tempData.liftedFront = pitchUp && (tempData.dist[0] < WARN_DIST) && (!tempData.liftDetected);
         tempData.liftedRear  = pitchDown && enemy_at_rear;
         tempData.fallOut = (!tempData.liftDetected) && isTipping;
-        tempData.beingLifted = (!tempData.liftDetected) && pitchUp && (tempData.dist[0] < WARN_DIST);
+        tempData.beingLifted = tempData.liftedFront;
 
-        // Phát hiện va chạm bằng cách lấy đạo hàm của độ lớn vector gia tốc
-        float current_a_mag = sqrt(tempData.accelX * tempData.accelX + tempData.accelY * tempData.accelY + tempData.accelZ * tempData.accelZ);
-        static float prev_a_mag = 1.0;  // Mặc định G = 1 khi đứng yên
-        float delta_a = fabsf(current_a_mag - prev_a_mag);
-        prev_a_mag = current_a_mag;
-        // THUẬT TOÁN NHẬN DIỆN VA CHẠM (IMPACT DETECTION
+        // THUẬT TOÁN NHẬN DIỆN VA CHẠM (IMPACT DETECTION)
         // 1. Chỉ lấy Vector 2D (Mặt phẳng XY), loại bỏ hoàn toàn nhiễu từ trọng lực trục Z
         float horizontal_accel = sqrt(tempData.accelX * tempData.accelX + tempData.accelY * tempData.accelY);
         
@@ -395,19 +418,9 @@ void TaskSensorCode(void * pvParameters) {
             tempData.sideDanger = false;
         }
 
-        // Đóng dấu thời gian ngay trước khi xuất xưởng dữ liệu
-        tempData.timestamp = millis(); 
-
-        // Đẩy toàn bộ dữ liệu cục bộ vào buffer chuẩn bị hoán đổi
-        sysBuffer[write_index] = tempData; 
-
-        // Lật bài, kích hoạt buffer vừa ghi thành buffer cho FSM đọc
-        read_index.store(write_index); 
-
-        // Ngắt mềm (Giữ nguyên lệnh Notify để đánh thức FSM)
-        // Nếu có dữ liệu ToF mới hoặc phát hiện các event nguy hiểm -> không đợi FSM ở Core 1 tự quay lại loop -> Core 0 phát tín hiệu TaskNotify vào thẳng FSM ép nó wake up xử lí ngay trong 0ms
+        // Đánh dấu cần đánh thức FSM ngay sau khi hoàn tất ghi Double-Buffer ở cuối vòng lặp
         if (has_new_tof || tempData.edgeDetect || tempData.fallOut || tempData.beingLifted || tempData.impactDetected) {
-            if (TaskFSMHandle != NULL) xTaskNotifyGive(TaskFSMHandle);
+            should_notify_fsm = true;
         }
 
         if (current_time - last_health_check >= 1000) {
@@ -463,12 +476,14 @@ void TaskSensorCode(void * pvParameters) {
                 // Ở đây chỉ ghi nhận lỗi để nếu > 3 lần (3s), FSM sẽ đưa xe vào STATE_DEF_LAST_STAND.
             }
 
-            // Kiểm tra TCRT Stuck (Kẹt ADC)
-            // ADC của ESP32 cực kỳ nhiễu. Nếu 5 chân đọc analog trả về MỘT GIÁ TRỊ Y HỆT KHÔNG ĐỔI trong suốt 1s,
-            // 100% là ADC đã bị kẹt hoặc đứt dây nguồn (kẹt ở 0 hoặc 4095).
-            if (tempData.line[0] == last_tcrt_vals[0] && tempData.line[1] == last_tcrt_vals[1] &&
-                tempData.line[2] == last_tcrt_vals[2] && tempData.line[3] == last_tcrt_vals[3] &&
-                tcrt_detect_val == last_tcrt_vals[4]) {
+            // Kiểm tra TCRT Stuck (Kẹt ADC): bỏ qua trường hợp tất cả cùng bão hòa 4095 trên nền đen
+            bool all_tcrt_same = (tempData.line[0] == last_tcrt_vals[0] && tempData.line[1] == last_tcrt_vals[1] &&
+                                  tempData.line[2] == last_tcrt_vals[2] && tempData.line[3] == last_tcrt_vals[3] &&
+                                  tcrt_detect_val == last_tcrt_vals[4]);
+            bool all_tcrt_saturated = (tempData.line[0] == 4095 && tempData.line[1] == 4095 &&
+                                       tempData.line[2] == 4095 && tempData.line[3] == 4095 &&
+                                       tcrt_detect_val == 4095);
+            if (all_tcrt_same && !all_tcrt_saturated) {
                 is_error_now = true;
                 DEBUG_PRINTLN(">>> SENSOR HEALTH: TCRT ADC STUCK!");
             }
@@ -485,7 +500,7 @@ void TaskSensorCode(void * pvParameters) {
                 sensor_error_count++;
                 if (sensor_error_count >= 3) { // Nếu lỗi > 3 lần (3 giây liên tiếp liệt)
                     tempData.hardwareFailure = true;
-                    if (TaskFSMHandle != NULL) xTaskNotifyGive(TaskFSMHandle); // Đánh thức FSM ngay lập tức
+                    should_notify_fsm = true; // Đánh thức FSM ngay sau khi lật buffer
                 }
             } else {
                 sensor_error_count = 0; 
@@ -560,7 +575,7 @@ void TaskSensorCode(void * pvParameters) {
 
         // Bơm cờ hệ thống theo giá trị TCRT bạn cấu hình
         tempData.hardwareFailure = false;
-        tempData.edgeDetect = (tempData.line[0] < TCRT_EDGE_TH || tempData.line[1] < TCRT_EDGE_TH || tempData.line[2] < TCRT_EDGE_TH || tempData.line[3] < TCRT_EDGE_TH);
+        tempData.edgeDetect = (tempData.line[0] <= TCRT_EDGE_TH || tempData.line[1] <= TCRT_EDGE_TH || tempData.line[2] <= TCRT_EDGE_TH || tempData.line[3] <= TCRT_EDGE_TH);
         
         bool is_tcrt_triggered = (tcrt_detect_val <= TCRT_LIFT_TH);
         bool is_d0_valid = (tempData.dist[0] < DIST_CLOSE || tempData.dist[0] > DIST_BLIND);
@@ -568,7 +583,7 @@ void TaskSensorCode(void * pvParameters) {
         
         // Đạp vạch trắng thì đánh thức FSM ngay lập tức (Ngắt mô phỏng)
         if (tempData.edgeDetect) {
-            xTaskNotifyGive(TaskFSMHandle); 
+            should_notify_fsm = true;
         }
 
         tempData.fallOut = false;
@@ -578,8 +593,14 @@ void TaskSensorCode(void * pvParameters) {
         tempData.liftedRear = false;
         tempData.beingLifted = false;
 #endif
+        // Đóng dấu thời gian, ghi vào buffer phụ và lật bài ĐÚNG 1 LẦN duy nhất (Lock-Free)
+        tempData.timestamp = millis();
         sysBuffer[write_index] = tempData;
         read_index.store(write_index);
+
+        if (should_notify_fsm && TaskFSMHandle != NULL) {
+            xTaskNotifyGive(TaskFSMHandle);
+        }
 
         // Trả lại tài nguyên CPU
         vTaskDelay(5 / portTICK_PERIOD_MS);

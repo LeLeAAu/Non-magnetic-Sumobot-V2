@@ -92,7 +92,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &I2COLED, OLED_RESET);
 // Quản lí dữ liệu và trạng thái toàn cục
 SystemData sysBuffer[2];               // Double-Buffer // thay thế cho sysData đơn
 std::atomic<uint8_t> read_index(0);    // Con trỏ nguyên tử chỉ vị trí buffer FSM sẽ đọc
-std::atomic<uint8_t> active_pwm(0);       // Tách riêng PWM ra biến atomic để tránh ghi đè chéo
+std::atomic<int16_t> active_pwm(0);       // Tách riêng PWM (có dấu) ra biến atomic để tránh ghi đè chéo
 volatile RobotState currentState = STATE_IDLE;
 volatile RobotState previousState = STATE_IDLE;
 volatile bool needsDisplayUpdate = false;
@@ -165,7 +165,7 @@ void setup() {
         delay(10);
         sensorsToF[i].setTimeout(50);
         if (!sensorsToF[i].init()) {
-            Serial.print("Lỗi khởi tạo VL53L1X số "); DEBUG_PRINTLN(i);
+            DEBUG_PRINT("Lỗi khởi tạo VL53L1X số "); DEBUG_PRINTLN(i);
             hardwareError = true;
         } else {
             sensorsToF[i].setAddress(VLX_ADDRESSES[i]); 
@@ -419,10 +419,17 @@ void loop() {
     static int last_disp_dist = -1;
     static bool last_disp_lost = false;
     static bool is_full_redraw_needed = true; // Cờ yêu cầu vẽ lại bộ khung tĩnh
+    static bool was_idle_sleeping = false;    // Theo dõi chuyển pha READY -> u_u sau 30s
 
     if (currentState == STATE_IDLE) { // Giao diện chờ
         last_shown_sec = -1;
         uint32_t idle_duration = current_time - state_start_time;
+        bool is_idle_sleeping = (idle_duration >= 30000);
+
+        if (is_idle_sleeping != was_idle_sleeping) {
+            is_full_redraw_needed = true;
+            was_idle_sleeping = is_idle_sleeping;
+        }
 
         // Check 100ms một lần, chỉ đẩy dữ liệu qua I2C nếu có sự thay đổi thật sự
         if (current_time - last_idle_draw >= 100) {
@@ -437,7 +444,7 @@ void loop() {
             bool needs_update = is_full_redraw_needed || status_changed || (!snap.isTargetLost && (angle_changed || dist_changed));
 
             if (needs_update) {
-                if (idle_duration < 30000) {  // Dưới 30 giây -> Thức chờ lệnh
+                if (!is_idle_sleeping) {  // Dưới 30 giây -> Thức chờ lệnh
                     if (is_full_redraw_needed) {
                         display.clearDisplay(); // Chỉ clear 1 lần duy nhất khi mới vào State
                         display.setTextSize(2);
@@ -492,6 +499,7 @@ void loop() {
     }
     else if (currentState == STATE_INIT_DELAY) {
         is_full_redraw_needed = true;
+        was_idle_sleeping = false;
         // Vẽ đếm ngược 3 -> 2 -> 1
         uint32_t elapsed = current_time - state_start_time;
         if (elapsed < 3000) {
@@ -508,6 +516,7 @@ void loop() {
     } 
     
     else if (currentState == STATE_CALIBRATION) {
+        was_idle_sleeping = false;
         if (is_full_redraw_needed) {
             display.clearDisplay();
             display.setTextSize(2);
@@ -524,6 +533,7 @@ void loop() {
 
     else {
         is_full_redraw_needed = true;
+        was_idle_sleeping = false;
         // Logic vẽ mặt
         last_shown_sec = -1; // Đảm bảo reset cờ đếm ngược
 

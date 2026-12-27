@@ -16,8 +16,6 @@ void TaskFSMCode(void * pvParameters) {
     static uint8_t forced_brake_count = 0;      // Đếm số lần bị đẩy lùi
     static uint8_t super_brake_count = 0;       // Đếm số lần Super Brake liên tiếp
     static bool has_confirmed_first_strike = false;
-    static uint32_t abs_strike_start = 0;
-    static uint32_t abs_elapsed = 0;
 
     static uint8_t strike_edge_count = 0;
     static uint32_t edge_ignore_start = 0;
@@ -36,25 +34,25 @@ void TaskFSMCode(void * pvParameters) {
     static uint8_t stalemate_cycles = 0; // Đếm số lần bế tắc
 
     for(;;) {
+        // Data snapshot: đọc buffer TRƯỚC khi lấy millis() để tránh underflow chéo Core
+        SystemData localData = sysBuffer[read_index.load()];
         uint32_t fsm_current_time = millis();
 
-        // Data spapshot
-        // Đọc không khoá, lấy dữ liệu từ buffer mới nhất với tốc độ cao
-        SystemData localData = sysBuffer[read_index.load()]; 
-        // Chặn quyền điều khiển nếu đang bật CALIBR
+        // Chặn quyền điều khiển nếu đang bật CALIBRATION_MODE
 #if CALIBRATION_MODE == 1
-            if (currentState != STATE_CALIBRATION) {
-                enterState(STATE_CALIBRATION);
-            }
+        if (currentState != STATE_CALIBRATION) {
+            enterState(STATE_CALIBRATION);
+        }
 #endif
 
-        // Giám sát watchdog: Kiểm tra xem dữ liệu có bị freeze không
-        if (fsm_current_time - localData.timestamp > 150) { 
+        // Giám sát watchdog: dùng phép trừ có dấu để chống underflow nếu Core 0 vừa cập nhật timestamp
+        if (localData.timestamp > 0 && (int32_t)(fsm_current_time - localData.timestamp) > 150) {
             DEBUG_PRINTLN(">>> CRITICAL ERROR: SENSOR CORE FROZEN! <<<");
 
-            // Xử lý khẩn cấp khi bị mù thông tin (ví dụ: Phanh cứng hoặc Lùi thủ thế)
-            if (currentState != STATE_IDLE && currentState != STATE_DEF_LAST_STAND) {
-                driveBot(-PWM_MAX, -PWM_MAX); 
+            // Xử lý khẩn cấp khi bị mù thông tin (không chạy motor khi IDLE/INIT_DELAY/CALIBRATION/LAST_STAND)
+            if (currentState != STATE_IDLE && currentState != STATE_INIT_DELAY &&
+                currentState != STATE_CALIBRATION && currentState != STATE_DEF_LAST_STAND) {
+                driveBot(-PWM_MAX, -PWM_MAX);
             }
 
             vTaskDelay(pdMS_TO_TICKS(5)); // Chờ nhẹ để nhường Core phục hồi bus I2C
@@ -84,7 +82,7 @@ void TaskFSMCode(void * pvParameters) {
         // Global Safety layer
         bool is_self_jerk_blind_time = (fsm_current_time - state_start_time < 80);
 
-        if (currentState != STATE_IDLE && currentState != STATE_INIT_DELAY) {
+        if (currentState != STATE_IDLE && currentState != STATE_INIT_DELAY && currentState != STATE_CALIBRATION) {
 
             // ƯU TIÊN 0: Cảm biến chết lâm sàng (> 3 lần)
             if (localData.hardwareFailure) {
@@ -197,8 +195,13 @@ void TaskFSMCode(void * pvParameters) {
             case STATE_IDLE:
             {
                 driveBot(0, 0); // Khoá động cơ
+                if (state_just_entered) {
+                    for (int i = 0; i < HIST_SIZE; i++) angle_histogram[i] = 999.0f;
+                    hist_idx = 0;
+                }
                 has_first_flanked = false; // RESET LẠI CỜ KHI BẮT ĐẦU HIỆP MỚI
                 super_brake_count = 0; // Xóa nợ Super Brake đầu trận
+                forced_brake_count = 0;
                 has_confirmed_first_strike = false;
                 // Ghi nhớ vị trí địch liên tục vào histogram
                 if (!localData.isTargetLost) {
@@ -237,36 +240,39 @@ void TaskFSMCode(void * pvParameters) {
                     }
                 }
 
-                if (fsm_current_time - state_start_time >= 0) { // Đã bỏ 3s đếm ngược theo yêu cầu -> Đưa ra quyết định ngay lập tức
-                        float target_angle = getModeAngle(angle_histogram, HIST_SIZE); 
+                // Luật UTC bắt buộc chờ 3000ms trước khi di chuyển (đổi thành 50 nếu test nhanh bỏ đếm ngược)
+                const uint32_t START_DELAY_MS = 3000;
+                if (fsm_current_time - state_start_time >= START_DELAY_MS) {
+                    float target_angle = getModeAngle(angle_histogram, HIST_SIZE);
 
-                        // NẾU LÀ LẦN ĐẦU TIÊN VÀ NHÌN THẤY ĐỊCH -> KÍCH HOẠT FIRST FLAN
-                        if (!has_first_flanked && target_angle != 999.0) {
+                    // NẾU LÀ LẦN ĐẦU TIÊN VÀ NHÌN THẤY ĐỊCH -> KÍCH HOẠT FIRST FLANK
+                    // Chỉ khóa cờ has_first_flanked khi enterState() thực sự thành công (tránh bị MIN_STT_TIME nuốt mất)
+                    if (!has_first_flanked && target_angle != 999.0) {
                         stored_first_angle = target_angle;
-                        has_first_flanked = true; // Khóa cờ, trận này không dùng đòn này nữa
-                        enterState(STATE_ATK_FIRST_FLANK);
-                        DEBUG_PRINTLN(">>> MỞ MÀN: CHẠY ĐÒN FIRST FLANK TẠT SƯỜN!");
-                        }
-                        else if (localData.dist[0] < CONF_ENY) { // Địch trước mặt
-                            enterState(STATE_ATK_LOCK); // Lock
-                            DEBUG_PRINTLN(">>> DELAY XONG: ĐỊCH NGAY TRƯỚC MẶT -> LOCK!");
-                        }
-                        else if (localData.dist[1] < CONF_ENY || localData.dist[2] < CONF_ENY ||
-                                localData.dist[3] < CONF_ENY || localData.dist[4] < CONF_ENY) {
-                            enterState(STATE_ATK_LOCK);
-                            DEBUG_PRINTLN(">>> DELAY XONG: ĐỊCH BÊN CẠNH");
-                        }
-                        else {
-                            enterState(STATE_SEARCH_ENEMY);
-                            float target_angle = getModeAngle(angle_histogram, HIST_SIZE);
-                            if (target_angle != 999.0) { // Xoay robot về góc đã ghi nhớ
-                                Serial.print(">>> DELAY XONG: TÌM KIẾM THEO GÓC GHI NHỚ: ");
-                                DEBUG_PRINTLN(target_angle);
-                            } else {
-                                DEBUG_PRINTLN(">>> DELAY XONG: MÙ HOÀN TOÀN -> VÀO CHẾ ĐỘ QUÉT XOAY ỐC!");
-                            }
+                        if (enterState(STATE_ATK_FIRST_FLANK)) {
+                            has_first_flanked = true;
+                            DEBUG_PRINTLN(">>> MỞ MÀN: CHẠY ĐÒN FIRST FLANK TẠT SƯỜN!");
                         }
                     }
+                    else if (localData.dist[0] < CONF_ENY) { // Địch trước mặt
+                        enterState(STATE_ATK_LOCK); // Lock
+                        DEBUG_PRINTLN(">>> DELAY XONG: ĐỊCH NGAY TRƯỚC MẶT -> LOCK!");
+                    }
+                    else if (localData.dist[1] < CONF_ENY || localData.dist[2] < CONF_ENY ||
+                             localData.dist[3] < CONF_ENY || localData.dist[4] < CONF_ENY) {
+                        enterState(STATE_ATK_LOCK);
+                        DEBUG_PRINTLN(">>> DELAY XONG: ĐỊCH BÊN CẠNH");
+                    }
+                    else {
+                        enterState(STATE_SEARCH_ENEMY);
+                        if (target_angle != 999.0) { // Xoay robot về góc đã ghi nhớ
+                            DEBUG_PRINT(">>> DELAY XONG: TÌM KIẾM THEO GÓC GHI NHỚ: ");
+                            DEBUG_PRINTLN(target_angle);
+                        } else {
+                            DEBUG_PRINTLN(">>> DELAY XONG: MÙ HOÀN TOÀN -> VÀO CHẾ ĐỘ QUÉT XOAY ỐC!");
+                        }
+                    }
+                }
                 break;
             }
 
@@ -303,7 +309,7 @@ void TaskFSMCode(void * pvParameters) {
                 }
 
                 // 1. GLOBAL SAFETY (Early Exit)
-                if (localData.edgeDetect) {
+                if (localData.edgeDetect && !should_ignore_edge) {
                     enterState(STATE_DEF_EDGE_AVOID);
                     DEBUG_PRINTLN(">>> FIRST FLANK BAILOUT: VẠCH TRẮNG -> NÉ!");
                     break;
@@ -355,7 +361,7 @@ void TaskFSMCode(void * pvParameters) {
                         // TRƯỜNG HỢP 3: +-90 độ = min -> Xoay kịch sàn 45 độ rồi phi thẳng
                         if (elapsed_time < TIME_PIVOT_45) { 
                             driveBot(PWM_MAX * turn_dir, -PWM_MAX * turn_dir);
-                        } else if (elapsed_time < TIME_RUSH_STRAIGHT) {
+                        } else if (elapsed_time < (TIME_PIVOT_45 + TIME_RUSH_STRAIGHT)) {
                             driveBot(PWM_MAX, PWM_MAX); 
                         } else {
                             enterState(STATE_ATK_LOCK);
@@ -396,10 +402,10 @@ void TaskFSMCode(void * pvParameters) {
                 if (localData.edgeDetect) {
                     clear_time = 0; // Đang đạp vạch -> reset đồng hồ "sạch vạch"
                     
-                    // CẤP ĐỘ 1: MATADOR DODGE (Né đòn ủi thẳng mặt ở sát mép)
-                    if (localData.dist[0] < WARN_DIST || localData.closingFast) {
-                        if (edge_FL || edge_BL) { esc_l = -PWM_MED; esc_r = -PWM_MAX; } 
-                        else { esc_l = -PWM_MAX; esc_r = -PWM_MED; }                    
+                    // CẤP ĐỘ 1: MATADOR DODGE (Chỉ lùi né khi VẠCH TRƯỚC dẫm mép; không lùi nếu chỉ vạch đuôi dẫm mép!)
+                    if ((edge_FL || edge_FR) && (localData.dist[0] < WARN_DIST || localData.closingFast)) {
+                        if (edge_FL) { esc_l = -PWM_MED; esc_r = -PWM_MAX; }
+                        else { esc_l = -PWM_MAX; esc_r = -PWM_MED; }
                     } 
                     // CẤP ĐỘ 2: TẬN THẾ TIER (Giẫm 3-4 mắt)
                     else if ((edge_FL && edge_FR && edge_BL) || (edge_FL && edge_FR && edge_BR)) {
@@ -481,6 +487,9 @@ void TaskFSMCode(void * pvParameters) {
                 else driveBot(-200, -200); 
 
                 static uint32_t stable_time = 0;
+                if (state_just_entered) {
+                    stable_time = 0;
+                }
                 // Nếu lấy lại thăng bằng thành công -> Recover
                 if (fabsf(localData.pitch) <= 5.0 && fabsf(localData.roll) <= 5.0 && !localData.fallOut) {
                     if (stable_time == 0) stable_time = fsm_current_time;
@@ -498,18 +507,24 @@ void TaskFSMCode(void * pvParameters) {
             case STATE_DEF_ANTI_LIFT:
             {
                 uint32_t elapsed_time = fsm_current_time - state_start_time;
+                static int base_escape_pwm = -PWM_MAX;
+                static uint32_t safe_ground_time = 0;
 
-                // Mặc định: Hếch mũi -> lùi (-), Hếch đít -> tiến (+)
-                int escape_pwm = localData.liftedFront ? -PWM_MAX : PWM_MAX; 
-                
+                // Chốt hướng thoát khi vừa vào state để tránh mũi hạ nhẹ là lao ngược lại nêm địch
+                if (state_just_entered) {
+                    base_escape_pwm = localData.liftedFront ? -PWM_MAX : PWM_MAX;
+                    safe_ground_time = 0;
+                }
+                int escape_pwm = base_escape_pwm;
+
                 // 1. TỰ CỨU MẠNG: CHỐNG RỚT ĐÀI OAN
-                // Bị hếch mũi (đang lùi) mà đít giẫm vạch -> Tràn ga tiến tới!
-                if (localData.liftedFront && (localData.line[2] <= TCRT_EDGE_TH || localData.line[3] <= TCRT_EDGE_TH)) {
+                // Đang lùi mà đít giẫm vạch -> Tràn ga tiến tới!
+                if (escape_pwm < 0 && (localData.line[2] <= TCRT_EDGE_TH || localData.line[3] <= TCRT_EDGE_TH)) {
                     escape_pwm = PWM_MAX; 
                     DEBUG_PRINTLN(">>> ANTI_LIFT: EDGE REAR DETECTED -> FORCE FORWARD!");
                 }
-                // Bị hếch đít (đang tiến) mà mũi giẫm vạch -> Tràn ga lùi kịch!
-                else if (localData.liftedRear && (localData.line[0] <= TCRT_EDGE_TH || localData.line[1] <= TCRT_EDGE_TH)) {
+                // Đang tiến mà mũi giẫm vạch -> Tràn ga lùi kịch!
+                else if (escape_pwm > 0 && (localData.line[0] <= TCRT_EDGE_TH || localData.line[1] <= TCRT_EDGE_TH)) {
                     escape_pwm = -PWM_MAX;
                     DEBUG_PRINTLN(">>> ANTI_LIFT: EDGE FRONT DETECTED -> FORCE REVERSE!");
                 }
@@ -532,7 +547,6 @@ void TaskFSMCode(void * pvParameters) {
                 }
 
                 // 3. ĐIỀU KIỆN THOÁT (Có bộ lọc nhiễu IMU)
-                static uint32_t safe_ground_time = 0;
                 if (!localData.liftedFront && !localData.liftedRear && fabsf(localData.pitch) <= 5.0 && fabsf(localData.roll) <= 5.0) {
                     if (safe_ground_time == 0) safe_ground_time = fsm_current_time;
                     
@@ -566,8 +580,8 @@ void TaskFSMCode(void * pvParameters) {
                     turn_dir = (localData.enemy_angle < 0 || localData.dist[3] < localData.dist[4]) ? -1 : 1;
                 }
 
-                // SAFETY NET: Cắt đứt chuỗi nếu đạp vạch trắng
-                if (localData.edgeDetect) {
+                // SAFETY NET: Cắt đứt chuỗi nếu đạp vạch trắng (tôn trọng Kamikaze mode)
+                if (localData.edgeDetect && !should_ignore_edge) {
                     enterState(STATE_DEF_EDGE_AVOID);
                     DEBUG_PRINTLN(">>> SIDE_GUARD INTERRUPT: EDGE DETECTED!");
                     break;
@@ -678,8 +692,8 @@ void TaskFSMCode(void * pvParameters) {
                 else {
                     search_dir = -search_dir; 
                     state_start_time = fsm_current_time; // Bắt đầu chu kỳ tìm kiếm mới
-                    Serial.print(">>> SEARCH TIMEOUT -> REVERSE DIRECTION (Dir: ");
-                    Serial.print(search_dir);
+                    DEBUG_PRINT(">>> SEARCH TIMEOUT -> REVERSE DIRECTION (Dir: ");
+                    DEBUG_PRINT(search_dir);
                     DEBUG_PRINTLN(")");
                 }
 
@@ -728,7 +742,7 @@ void TaskFSMCode(void * pvParameters) {
 
                 // 2. EARLY EXIT 2: ĐẠP VẠCH TRƯỚC
                 // Vì bây giờ ta liên tục lao lên, rủi ro giẫm vạch trước cao hơn vạch đuôi
-                if (localData.edgeDetect) {
+                if (localData.edgeDetect && !should_ignore_edge) {
                     enterState(STATE_DEF_EDGE_AVOID);
                     DEBUG_PRINTLN(">>> OFFENSIVE RECOVER: THẤY VẠCH -> AVOID!");
                     break;
@@ -792,13 +806,10 @@ void TaskFSMCode(void * pvParameters) {
 
                 if (state_just_entered) stalemate_cycles = 0;
 
-                // PHẢN XẠ TẠT MÚ KHI ĐỊCH LÁCH GẮT / MẤT DẤU CHỚP NHOÁNG (< 200ms)
+                // PHẢN XẠ KHI MẤT DẤU CHỚP NHOÁNG (< 200ms): giữ nguyên trạng thái LOCK, không gọi lại enterState
                 if (localData.isTargetLost) {
-                    
-                    // Nếu thời gian mất dấu nhỏ hơn 200ms -> Lập tức tung đòn giả để quét sườn đánh chặn
                     if (lost_duration < 200) {
-                        enterState(STATE_ATK_LOCK); // Ép giữ LOCK
-                        DEBUG_PRINTLN(">>> TARGET FLASH-LOST (<200ms) -> GIỮ LOCK ĐỂ BÁM ĐUỔI!");
+                        // Tiếp tục bám theo đà/hướng cũ trong thời gian chờ ToF bắt lại
                         break;
                     }
 
@@ -892,10 +903,9 @@ void TaskFSMCode(void * pvParameters) {
                     is_ready_to_strike = true;
                     DEBUG_PRINTLN(">>> LOCK: EXPOSED CORNER DETECTED -> FORCING STRIKE!");
                 }
-                else if (localData.dist[0] < DIST_CLOSE && fabsf(err_angle) <= ANGLE_WIDE) {
-                    enterState(STATE_ATK_LOCK); 
+                else if (localData.dist[0] < DIST_CLOSE && fabsf(err_angle) > ANGLE_WIDE) {
+                    // Địch rất gần nhưng lệch góc nặng -> tiếp tục giữ LOCK để bẻ lái chỉnh tâm
                     DEBUG_PRINTLN(">>> LOCK WARNING: QUÁ GẦN NHƯNG LỆCH GÓC NẶNG");
-                    break;
                 }
 
                 if (is_ready_to_strike) {
@@ -921,6 +931,11 @@ void TaskFSMCode(void * pvParameters) {
                                 }
                                 failed_strike_count = 0; 
                                 lock_retries = 0;
+                            } else {
+                                // Khóa mục tiêu thành công -> BUNG ĐÒN STRIKE NGAY!
+                                enterState(STATE_ATK_STRIKE);
+                                lock_retries = 0;
+                                DEBUG_PRINTLN(">>> LOCK SUCCESS -> STRIKE!");
                             }
                         }
                     }
@@ -933,8 +948,8 @@ void TaskFSMCode(void * pvParameters) {
                     break;
                 }
 
-                // Ưu tiên cao: tránh rơi khỏi sàn
-                if (localData.edgeDetect && localData.dist[0] < WARN_DIST) {
+                // Ưu tiên cao: tránh rơi khỏi sàn (tôn trọng Kamikaze mode)
+                if (localData.edgeDetect && !should_ignore_edge && localData.dist[0] < WARN_DIST) {
                     enterState(STATE_DEF_EDGE_AVOID);
                     DEBUG_PRINTLN(">>> LOCK: EDGE RISK -> AVOID!");
                     break;
@@ -958,15 +973,24 @@ void TaskFSMCode(void * pvParameters) {
             {
                 uint32_t elapsed_time = fsm_current_time - state_start_time;
                 
-                // Khai báo biến đếm
+                // Khai báo biến đếm (dùng chung has_confirmed_first_strike ở phạm vi TaskFSMCode để STATE_IDLE reset được)
                 static uint32_t pushed_back_start = 0;
-                static bool has_confirmed_first_strike = false;
                 static uint32_t abs_strike_start = 0;
+                static uint32_t continuous_vx_start = 0;
 
                 // ANCHOR BRAKE TẠI MÉP VỰC (WORM GEAR LOCK)
                 static uint32_t rear_safe_timer = 0;
                 static bool edge_anchor_active = false;
                 const uint32_t REAR_SAFE_TIMEOUT = 150; // [X] = 150ms
+
+                // Reset toàn bộ cờ nội bộ TRƯỚC khi kiểm tra Anchor Brake để không bị kẹt trạng thái từ lần STRIKE trước
+                if (state_just_entered) {
+                    abs_strike_start = fsm_current_time;
+                    pushed_back_start = 0;
+                    continuous_vx_start = 0;
+                    edge_anchor_active = false;
+                    rear_safe_timer = 0;
+                }
 
                 // Đọc cảm biến line sau kết hợp điều kiện góc chính diện VÀ khoảng cách d0 nằm trong STRIKE_DIST
                 bool rear_on_edge = (localData.line[2] <= TCRT_EDGE_TH || localData.line[3] <= TCRT_EDGE_TH) &&
@@ -993,11 +1017,13 @@ void TaskFSMCode(void * pvParameters) {
                     break; // QUAN TRỌNG: Ngắt luồng tại đây, không cho phép chạy các lệnh xả PWM phía dưới
                 }
 
-                // Reset cờ khi vừa bước vào State
-                if (state_just_entered) {
-                    abs_strike_start = fsm_current_time;
-                    pushed_back_start = 0; // Quan trọng: Đặt lại mốc thời gian lùi
+                // Nếu mắt bụng xác nhận đã bế địch lên lưỡi ủi -> chuyển sang ATK_LIFT đẩy dứt điểm
+                if (localData.liftDetected) {
+                    enterState(STATE_ATK_LIFT);
+                    DEBUG_PRINTLN(">>> STRIKE -> BẾ ĐƯỢC ĐỊCH LÊN NÊM -> ATK_LIFT!");
+                    break;
                 }
+
                 uint32_t abs_elapsed = fsm_current_time - abs_strike_start;
 
                 // 0. THEO DÕI VÀ BYPASS KHẨN CẤP NẾU BỊ ĐẨY LÙI THỰC TẾ (imu_v_x < -50 mm/s)
@@ -1107,29 +1133,23 @@ void TaskFSMCode(void * pvParameters) {
                     break; 
                 }
                 
-                // --- TRACKING ĐÀ TIẾN LIÊN TỤC THEO LỆNH (v_0 > 150 mm/s tức 0.15 m/s) ---
-                static uint32_t continuous_v0_start = 0;
-                
-                // Trạng thái vừa bước vào STRIKE thì reset bộ đếm
-                if (state_just_entered) {
-                    continuous_v0_start = 0;
-                }
-
-                if (localData.v_0 > 150.0f) {
-                    if (continuous_v0_start == 0) continuous_v0_start = fsm_current_time;
+                // --- TRACKING ĐÀ TIẾN THỰC TẾ TỪ IMU (imu_v_x > 150 mm/s) ---
+                // Không dùng v_0 vì v_0 chỉ là vận tốc ước lượng theo PWM (luôn > 500 mm/s khi đang húc dù xe bị kẹt đứng yên)
+                if (localData.imu_v_x > 150.0f) {
+                    if (continuous_vx_start == 0) continuous_vx_start = fsm_current_time;
                 } else {
-                    continuous_v0_start = 0; // Hụt ga hoặc phanh thì reset đếm lại
+                    continuous_vx_start = 0;
                 }
 
                 // TIMEOUT BẾ TẮC THỰC SỰ CHỜ PHANH HOẶC LAO TIẾP
                 if (elapsed_time > 1200) { 
                     
-                    // Yêu cầu v_0 > 150mm/s liên tục trong ít nhất 150ms để lọc nhiễu nhấp nhả
-                    bool has_continuous_v0 = (continuous_v0_start > 0 && (fsm_current_time - continuous_v0_start) > 150);
+                    // Yêu cầu imu_v_x > 150mm/s liên tục trong ít nhất 150ms để lọc nhiễu
+                    bool has_continuous_vx = (continuous_vx_start > 0 && (fsm_current_time - continuous_vx_start) > 150);
 
-                    if (has_continuous_v0 || localData.accelX > 0.1f) {
+                    if (has_continuous_vx || localData.accelX > 0.1f) {
                         state_start_time = fsm_current_time - 500; 
-                        DEBUG_PRINTLN(">>> v_0 > 0.15m/s LIÊN TỤC -> BYPASS BRAKE, ÉP STRIKE TỚI CÙNG!");
+                        DEBUG_PRINTLN(">>> IMU BÁO VẪN ĐANG TIẾN (>0.15m/s) -> BYPASS BRAKE, ÉP STRIKE TỚI CÙNG!");
                     } else {
                         if (localData.v_e < 50.0) failed_strike_count++; 
                         forced_brake_count++; 
@@ -1171,6 +1191,14 @@ void TaskFSMCode(void * pvParameters) {
                     }
                 }
 
+                // XẢ LỰC ÉP SỚM NẾU PHANH VẪN BỊ CÀY LÙI (áp dụng cho cả Normal / Super / Ultra Brake)
+                if (localData.accelX < -0.4f && elapsed_time > 100) {
+                    // Địch quá khỏe, càng phanh càng trượt lùi -> Bật dậy khô máu!
+                    enterState(STATE_ATK_STRIKE);
+                    DEBUG_PRINTLN(">>> BRAKE FAILED: BỊ KÉO LÊ NGƯỢC -> BẬT DẬY STRIKE ĐỂ CÀY XOẮN!");
+                    break;
+                }
+
                 // Chọn thời gian phanh: Ultra = 30000ms, Super = 1500ms, Thường = 250ms
                 uint32_t current_brake_target = is_ultra_brake ? 30000 : (is_super_brake ? 1500 : 250);
 
@@ -1189,23 +1217,13 @@ void TaskFSMCode(void * pvParameters) {
                         // Logic Brake chớp nhoáng 250ms nguyên bản
                         if (localData.dist[0] <= WARN_DIST && fabsf(localData.enemy_angle) <= 15.0) {
                             stalemate_cycles++; 
-                            
                             if (stalemate_cycles >= 2) {
-                                stalemate_cycles = 0; 
-                                // KHÔNG FEINT, KHÔNG RECOVER. Hết thời gian chờ phanh là lao lên húc tiếp!
-                                enterState(STATE_ATK_STRIKE); 
+                                stalemate_cycles = 0;
                                 DEBUG_PRINTLN(">>> STALEMATE ĐÃ ĐỦ LÂU -> NHẢ PHANH, BẬT LẠI STRIKE!");
                             } else {
-                                enterState(STATE_ATK_STRIKE);
                                 DEBUG_PRINTLN(">>> BRAKE DONE -> RE-STRIKE!");
                             }
-                        }
-                        // XẢ LỰC ÉP NẾU PHANH VẪN BỊ CÀY LÙI (Worm gear khoá rồi mà vẫn bị trượt)
-                        else if (localData.accelX < -0.4f && elapsed_time > 100) {
-                            // Địch quá khỏe, càng phanh càng chết. Bật dậy khô máu!
-                            enterState(STATE_ATK_STRIKE); 
-                            DEBUG_PRINTLN(">>> BRAKE FAILED: BỊ KÉO LÊ NGƯỢC -> BẬT DẬY STRIKE ĐỂ CÀY XOẮN!");
-                            break;
+                            enterState(STATE_ATK_STRIKE);
                         }
                         else {
                             stalemate_cycles = 0; 
@@ -1224,8 +1242,8 @@ void TaskFSMCode(void * pvParameters) {
                 uint32_t elapsed_time = fsm_current_time - state_start_time; 
                 driveBot(PWM_MAX, PWM_MAX);
                 
-                // 1. Chống tự sát: Thấy vạch trắng phải dừng nhấc và lo giữ mạng
-                if (localData.edgeDetect) {
+                // 1. Chống tự sát: Thấy vạch trắng phải dừng nhấc và lo giữ mạng (tôn trọng Kamikaze mode)
+                if (localData.edgeDetect && !should_ignore_edge) {
                     enterState(STATE_DEF_EDGE_AVOID);
                     DEBUG_PRINTLN(">>> ATK_LIFT: EDGE DETECTED -> ABORT AND AVOID!");
                     break;
@@ -1252,16 +1270,10 @@ void TaskFSMCode(void * pvParameters) {
                 // ép chặt lưỡi ủi Teflon sát rạt xuống mặt sàn, biến xe thành một cái nêm.
                 driveBot(80, 80); 
 
-                // Ngay khi địch lọt vào 150, hoặc IMU CẢM NHẬN ĐƯỢC LỰC ÉP VẬT LÝ từ trước mặt
+                // Ngay khi địch lọt vào 150mm, hoặc IMU cảm nhận lực ép vật lý từ trước mặt -> Bẩy Uppercut
                 if (localData.dist[0] <= 150 || localData.accelX < -0.2f || localData.impactDetected) {
                     enterState(STATE_ATK_STRIKE); 
-                    DEBUG_PRINTLN(">>> COUNTER RUSH: XÚC GIÁC IMU KÍCH HOẠT -> BUNG MAX GA (UPPERCUT)!");
-                }
-
-                // Ngay khi địch lọt vào 150, dậm kịch ga để bẩy
-                else if (localData.dist[0] <= 150) {
-                    enterState(STATE_ATK_STRIKE); 
-                    DEBUG_PRINTLN(">>> COUNTER RUSH: ĐỊCH VÀO TẦM (<150mm) -> BUNG MAX GA (UPPERCUT)!");
+                    DEBUG_PRINTLN(">>> COUNTER RUSH: ĐỊCH VÀO TẦM / XÚC GIÁC IMU -> BUNG MAX GA (UPPERCUT)!");
                 }
                 // Nếu địch lươn lẹo bẻ lái sang hướng khác (lệch góc > 20 độ) -> Hủy rình, ngắm lại
                 else if (fabsf(localData.enemy_angle) > 20.0) {
@@ -1295,16 +1307,17 @@ void TaskFSMCode(void * pvParameters) {
     } // ĐÓNG VÒNG LẶP FOR(;;)
 } // ĐÓNG HÀM TaskFSMCode
 
-void enterState(RobotState newState) {
+bool enterState(RobotState newState) {
     // --- LỌC NHIỄU (DEBOUNCE) STATE ---
     // Tránh tình trạng bot nhảy liên tục giữa các trạng thái trong vài ms
     if (newState != STATE_DEF_LAST_STAND && 
         newState != STATE_DEF_EDGE_AVOID && 
         newState != STATE_DEF_ANTI_LIFT &&
-        newState != STATE_REC_RECOVER) {
+        newState != STATE_REC_RECOVER &&
+        newState != STATE_CALIBRATION) {
         
         if (millis() - state_start_time < MIN_STT_TIME) {
-            return; // Bỏ qua lệnh chuyển trạng thái này
+            return false; // Bỏ qua lệnh chuyển trạng thái này
         }
     }
 
@@ -1325,7 +1338,8 @@ void enterState(RobotState newState) {
     }
     
     // Luôn báo cho loop() biết FSM vừa chuyển state để cập nhật màn hình
-    needsDisplayUpdate = true; 
+    needsDisplayUpdate = true;
+    return true;
 }
 
 float getModeAngle(float* history, int size) {
@@ -1365,6 +1379,7 @@ const char* getStateName(RobotState state) {
         case STATE_ATK_DELAY_RUSH: return "DELAY_RUSH";
         case STATE_ATK_LOCK: return "LOCK";
         case STATE_ATK_STALEMATE_BRAKE: return "BRAKE";
+        case STATE_DEF_ANTI_PUSH: return "ANTI_PUSH";
         case STATE_DEF_SIDE_GUARD: return "SIDE_GUARD";
         case STATE_DEF_REAR_GUARD: return "REAR_GUARD";
         case STATE_DEF_EDGE_AVOID: return "EDGE_AVOID";

@@ -172,7 +172,7 @@ struct SystemData {
     float v_0 = 0.0f; // Vận tốc của bot
     float v_e = 0.0f; // Vận tốc tiếp cận của bot đối thủ
     float t_robot = 0.0f, t_enemy = 9999.0f; // Thời gian dự kiến để chạm mục tiêu
-    uint16_t current_PWM = 0; // Giá trị PWM hiện tại đang xuất ra motor
+    int16_t current_PWM = 0; // Giá trị PWM hiện tại đang xuất ra motor (có dấu: âm = lùi)
     float imu_v_x = 0.0f; // Vận tốc tuyến tính ước lượng từ IMU (mm/s)
     
     // Boolean Flags (Chỉ chứa data do Sensor Core 0 tạo ra)
@@ -197,7 +197,7 @@ const char* getStateName(RobotState state);
 // Hệ thống Lock-Free Double-Buffer
 extern SystemData sysBuffer[2];
 extern std::atomic<uint8_t> read_index;
-extern std::atomic<uint8_t> active_pwm;
+extern std::atomic<int16_t> active_pwm;
 extern SemaphoreHandle_t serialMutex;
 
 // Trạng thái FSM & Kích hoạt OLED

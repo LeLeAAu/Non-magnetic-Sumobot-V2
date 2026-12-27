@@ -5,10 +5,6 @@
 #include <math.h> 
 
 void drawCurrentFace() {
-    display.clearDisplay();
-    display.setTextSize(4);
-    display.setTextColor(SSD1306_WHITE);
-    
     int curX = 28; // Tọa độ X mặc định
     const char* face = "";
 
@@ -34,6 +30,7 @@ void drawCurrentFace() {
             curX = 22; face = "T_T"; break;
 
         // Nhóm tấn công bạo lực, dồn ép
+        case STATE_ATK_FIRST_FLANK:
         case STATE_ATK_STRIKE:
         case STATE_ATK_LIFT:
         case STATE_ATK_DELAY_RUSH:
@@ -49,10 +46,13 @@ void drawCurrentFace() {
 
         // Các trạng thái mặc định như IDLE, CALIBRATION... đã có chữ ở main.ino lo
         default: 
-            return; // Không in mặt gì cả
+            return; // Không xóa hay in đè màn hình
     }
 
     // In khuôn mặt ra OLED
+    display.clearDisplay();
+    display.setTextSize(4);
+    display.setTextColor(SSD1306_WHITE);
     display.setCursor(curX, 0);
     display.print(face);
     display.display();
