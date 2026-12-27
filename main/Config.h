@@ -198,6 +198,7 @@ const char* getStateName(RobotState state);
 extern SystemData sysBuffer[2];
 extern std::atomic<uint8_t> read_index;
 extern std::atomic<uint8_t> active_pwm;
+extern SemaphoreHandle_t serialMutex;
 
 // Trạng thái FSM & Kích hoạt OLED
 extern volatile RobotState currentState;

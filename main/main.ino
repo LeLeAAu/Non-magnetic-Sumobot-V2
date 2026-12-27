@@ -83,6 +83,7 @@ volatile uint16_t sim_in_ttp223 = 0;
 #endif
 
 SemaphoreHandle_t paramMutex;
+SemaphoreHandle_t serialMutex;
 
 // Khởi tạo đối tượng hệ thống
 TwoWire I2COLED = TwoWire(1);
@@ -113,6 +114,7 @@ LSM6DS3 myIMU(I2C_MODE, 0x6B);
 void setup() {
     Serial.begin(115200);
     paramMutex = xSemaphoreCreateMutex();
+    serialMutex = xSemaphoreCreateMutex();
     // Khởi tạo OLED sớm để hiện thị Boot
     I2COLED.begin(OLED_SDA, OLED_SCL, 100000); // Khởi tạo I2C1
     if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
@@ -205,24 +207,21 @@ void TelemetryRxTask(void *pvParameters) {
     uint8_t rx_buffer[256];
     uint8_t decode_buffer[256];
     size_t rx_idx = 0;
-    bool in_packet = false;
+    bool overflowed = false;
 
     while (1) {
         while (Serial.available()) {
             uint8_t c = Serial.read();
-            if (!in_packet && c == 0x00) {
-                in_packet = true;
-                rx_idx = 0;
-            } else if (in_packet && c == 0x00) {
-                // Kết thúc gói
-                if (rx_idx > 0) {
+            if (c == 0x00) {
+                // Mọi byte 0x00 đều là ranh giới khung COBS -> không bị lệch pha khi mất byte
+                if (rx_idx > 0 && !overflowed) {
                     int dec_len = cobs_decode(rx_buffer, rx_idx, decode_buffer);
-                    if (dec_len >= 3) { // type + length + crc
+                    if (dec_len >= 5) { // tối thiểu: type (1) + length (2) + crc (2)
                         uint8_t type = decode_buffer[0];
                         uint16_t len = decode_buffer[1] | (decode_buffer[2] << 8);
-                        if (dec_len >= 3 + len + 2) {
-                            uint16_t recv_crc = decode_buffer[3+len] | (decode_buffer[3+len+1] << 8);
-                            uint16_t calc_crc = crc16_ccitt(decode_buffer, 3+len);
+                        if (len <= sizeof(decode_buffer) - 5 && dec_len >= (int)(3 + len + 2)) {
+                            uint16_t recv_crc = decode_buffer[3 + len] | (decode_buffer[3 + len + 1] << 8);
+                            uint16_t calc_crc = crc16_ccitt(decode_buffer, 3 + len);
                             if (recv_crc == calc_crc) {
                                 if (type == 0x02) { // PARAM_SET
                                     // payload: param_id (2 byte) + value (4 byte float)
@@ -236,7 +235,7 @@ void TelemetryRxTask(void *pvParameters) {
                                     sendAllParameters();
                                 } else if (type == 0x05) { // SIM_INJECT_DATA
 #if SIMULATION_MODE
-                                    if (len >= 20) { // 10 biến uint16 = 20 bytes
+                                    if (len >= 22) { // 11 biến uint16 = 22 bytes (5 dist + 5 line + 1 ttp223)
                                         memcpy((void*)sim_in_dist, &decode_buffer[3], 10);
                                         memcpy((void*)sim_in_line, &decode_buffer[13], 10);
                                         memcpy((void*)&sim_in_ttp223, &decode_buffer[23], 2); // Trích xuất trạng thái TTP223
@@ -247,9 +246,14 @@ void TelemetryRxTask(void *pvParameters) {
                         }
                     }
                 }
-                in_packet = false;
-            } else if (in_packet && rx_idx < sizeof(rx_buffer)) {
-                rx_buffer[rx_idx++] = c;
+                rx_idx = 0;
+                overflowed = false;
+            } else {
+                if (rx_idx < sizeof(rx_buffer)) {
+                    rx_buffer[rx_idx++] = c;
+                } else {
+                    overflowed = true;
+                }
             }
         }
         vTaskDelay(pdMS_TO_TICKS(2));
@@ -282,11 +286,13 @@ void updateParameter(uint16_t param_id, float value) {
     }
 }
 void sendAllParameters() {
-    uint8_t payload[11 * 6]; // 11 tham số, mỗi tham số gồm 2 byte ID + 4 byte Float
-    int idx = 0;
+    constexpr size_t MAX_PARAMS = 20;
+    uint8_t payload[MAX_PARAMS * 6]; // Đủ chỗ cho tối đa 20 tham số (hiện có 17 tham số = 102 bytes)
+    size_t idx = 0;
 
-    // Biểu thức Lambda hỗ trợ đóng gói nhanh dữ liệu
+    // Biểu thức Lambda hỗ trợ đóng gói nhanh dữ liệu có kiểm tra biên an toàn
     auto packParam = [&](uint16_t id, float val) {
+        if (idx + 6 > sizeof(payload)) return;
         payload[idx++] = id & 0xFF;
         payload[idx++] = (id >> 8) & 0xFF;
         memcpy(&payload[idx], &val, 4);
@@ -325,13 +331,16 @@ void sendAllParameters() {
     frame[3 + idx] = crc & 0xFF;
     frame[3 + idx + 1] = (crc >> 8) & 0xFF;
 
-    uint8_t cobs_buf[256];
-    size_t cobs_len = cobs_encode(frame, 3 + idx + 2, cobs_buf);
+    uint8_t tx_packet[260];
+    tx_packet[0] = 0x00;
+    size_t cobs_len = cobs_encode(frame, 3 + idx + 2, tx_packet + 1);
+    tx_packet[1 + cobs_len] = 0x00;
 
-    // Xuất luồng nhị phân ra cổng Serial
-    Serial.write(0x00);
-    Serial.write(cobs_buf, cobs_len);
-    Serial.write(0x00);
+    // Xuất luồng nhị phân liền mạch ra Serial (được bảo vệ bởi serialMutex)
+    if (serialMutex != NULL && xSemaphoreTake(serialMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        Serial.write(tx_packet, cobs_len + 2);
+        xSemaphoreGive(serialMutex);
+    }
 }
 
 #if DEBUG_LEVEL >= 2
@@ -556,5 +565,9 @@ void loop() {
     }
 #endif
 
-    vTaskDelay(pdMS_TO_TICKS(50));
+#if DEBUG_LEVEL >= 1
+    vTaskDelay(pdMS_TO_TICKS(20)); // Đủ nhịp để gửi telemetry 25Hz (40ms) khi debug
+#else
+    vTaskDelay(pdMS_TO_TICKS(50)); // Chế độ thi đấu giữ nguyên 50ms để tiết kiệm CPU Core 1
+#endif
 }

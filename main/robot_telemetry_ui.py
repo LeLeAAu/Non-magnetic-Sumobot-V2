@@ -17,7 +17,7 @@ PARAM_GET_TYPE = 0x03
 PARAM_IDS = {
     'WARN_DIST': 1, 'STRIKE_DIST': 2, 'PWM_MAX': 3, 'PWM_STRIKE_HOLD': 4,
     'PWM_HIGH': 5, 'PWM_MED': 6, 'PWM_LOW': 7, 'V_MAX_60': 8,
-    'OMEGA_60': 9, 'KP_STEERING': 10, 'FEINT_CHANCE': 11, 'ATK_LOCK_TIME': 12,
+    'OMEGA_60': 9, 'KP_STEERING': 10, 'ATK_LOCK_TIME': 12,
     'TCRT_EDGE_TH': 13, 'TOF_OFFSET_0': 14, 'TOF_OFFSET_1': 15,
     'TOF_OFFSET_2': 16, 'TOF_OFFSET_3': 17, 'TOF_OFFSET_4': 18,
 }
@@ -26,7 +26,7 @@ PARAM_IDS = {
 PARAM_NAMES = {
     1: 'WARN_DIST (mm)', 2: 'STRIKE_DIST (mm)', 3: 'PWM_MAX', 4: 'PWM_STRIKE_HOLD',
     5: 'PWM_HIGH', 6: 'PWM_MED', 7: 'PWM_LOW', 8: 'V_MAX_60 (mm/s)',
-    9: 'OMEGA_60 (deg/s)', 10: 'KP_STEERING', 11: 'FEINT_CHANCE (%)', 12: 'ATK_LOCK_TIME (ms)',
+    9: 'OMEGA_60 (deg/s)', 10: 'KP_STEERING', 12: 'ATK_LOCK_TIME (ms)',
     13: 'TCRT_EDGE_TH (0-4095)', 14: 'OFFSET d0 (mm)', 15: 'OFFSET d1 (mm)',
     16: 'OFFSET d2 (mm)', 17: 'OFFSET d3 (mm)', 18: 'OFFSET d4 (mm)',
 }
@@ -50,8 +50,10 @@ def cobs_decode(data):
     i = 0
     while i < len(data):
         code = data[i]
+        if code == 0:
+            return None
         i += 1
-        for j in range(code - 1):
+        for _ in range(code - 1):
             if i >= len(data):
                 return None
             out.append(data[i])
@@ -95,8 +97,6 @@ class RobotTelemetryUI:
 
         self.recording = False
         self.record_data = []
-        
-        self.sim_inject_active = True
         self.root.after(100, self.send_sim_inject_loop)
 
     # TAB 1: GIAO DIỆN MỚI
@@ -104,8 +104,8 @@ class RobotTelemetryUI:
         # Kiểm tra xem cửa sổ chính còn tồn tại không, nếu đã bị đóng thì ngắt loop luôn
         if not self.root.winfo_exists():
             return
-        # Bắn dữ liệu ép thông số xuống xe mỗi 100ms
-        if self.running and self.serial_port and self.serial_port.is_open:
+        # Chỉ bắn dữ liệu mô phỏng xuống xe khi người dùng bật Sim Inject
+        if self.sim_inject_var.get() and self.running and self.serial_port and self.serial_port.is_open:
             try:
                 payload = struct.pack('<11H', 
                     self.slider_vars["d0"].get(), self.slider_vars["d1"].get(),
@@ -121,7 +121,7 @@ class RobotTelemetryUI:
                 frame += struct.pack('<H', crc)
                 cobs_frame = self.cobs_encode(frame)
                 self.serial_port.write(b'\x00' + cobs_frame + b'\x00')
-            except Exception as e:
+            except Exception:
                 pass
         self.root.after(100, self.send_sim_inject_loop)
         
@@ -154,10 +154,10 @@ class RobotTelemetryUI:
             ("Khoảng cách d0", 2000, "d0"),
             ("Khoảng cách d2", 2000, "d2"),
             ("Khoảng cách d4", 2000, "d4"),
-            ("TCRT_BL", 4096, "bl"),
-            ("TCRT_BR", 4096, "br"),
-            ("TCRT_FL", 4096, "fl"),
-            ("TCRT_FR", 4096, "fr"),
+            ("TCRT_BL", 4095, "bl"),
+            ("TCRT_BR", 4095, "br"),
+            ("TCRT_FL", 4095, "fl"),
+            ("TCRT_FR", 4095, "fr"),
         ]
 
         for i, (label, max_val, key) in enumerate(sliders_config):
@@ -206,7 +206,7 @@ class RobotTelemetryUI:
             self.impact_inds[name] = lbl
 
         # 3. Slider TCRT_DETECT (Bên phải)
-        detect_container, self.slider_vars["detect"] = create_v_slider(bottom_frame, "TCRT_DETECT", 4096)
+        detect_container, self.slider_vars["detect"] = create_v_slider(bottom_frame, "TCRT_DETECT", 4095)
         detect_container.pack(side=tk.RIGHT, padx=50)
         
         # 4. TTP223 Button 
@@ -234,14 +234,17 @@ class RobotTelemetryUI:
         self.ttp_btn.config(bg="red", relief="raised")
         self.ttp_lbl_status.config(text="OFF")
         
-    def safe_update_ui(self, ts, enemy_angle, dist, line, v_e, v_0, state_str, tcrt_detect_val, flags):
-        # 1. Thao tác mảng an toàn tuyệt đối trên UI Thread
+    def safe_update_ui(self, ts, enemy_angle, dist, line, v_e, v_0, state_id, state_str, tcrt_detect_val, flags):
+        # 1. Thao tác mảng & record an toàn tuyệt đối trên UI Thread
         self.telemetry_data['timestamp'].append(ts)
         self.telemetry_data['enemy_angle'].append(enemy_angle)
 
         if len(self.telemetry_data['timestamp']) > self.max_points:
             self.telemetry_data['timestamp'] = self.telemetry_data['timestamp'][-self.max_points:]
             self.telemetry_data['enemy_angle'] = self.telemetry_data['enemy_angle'][-self.max_points:]
+
+        if self.recording:
+            self.record_data.append([ts, dist[0], enemy_angle, v_e, state_id])
 
         # 2. Cập nhật Text V0 và Ve
         self.state_large_label.config(text=f"STATE:\n{state_str}\n\nV0= {v_0:.1f} mm/s\nVe= {v_e:.1f} mm/s")
@@ -278,16 +281,27 @@ class RobotTelemetryUI:
         ttk.Label(self.serial_frame, text="Cổng COM:").grid(row=0, column=0, padx=5, pady=5)
         self.combo_port = ttk.Combobox(self.serial_frame, values=self.get_serial_ports())
         self.combo_port.grid(row=0, column=1, padx=5, pady=5)
-        ttk.Button(self.serial_frame, text="Kết nối", command=self.connect_serial).grid(row=0, column=2, padx=5)
-        ttk.Button(self.serial_frame, text="Ngắt kết nối", command=self.disconnect_serial).grid(row=0, column=3, padx=5)
+        ttk.Button(self.serial_frame, text="Làm mới", command=self.refresh_serial_ports).grid(row=0, column=2, padx=5)
+        ttk.Button(self.serial_frame, text="Kết nối", command=self.connect_serial).grid(row=0, column=3, padx=5)
+        ttk.Button(self.serial_frame, text="Ngắt kết nối", command=self.disconnect_serial).grid(row=0, column=4, padx=5)
         self.status_label = ttk.Label(self.serial_frame, text="Chưa kết nối", foreground="red")
-        self.status_label.grid(row=1, column=0, columnspan=4, pady=10)
+        self.status_label.grid(row=1, column=0, columnspan=5, pady=10)
         ttk.Button(self.serial_frame, text="Record", command=self.start_record).grid(row=3, column=0)
         ttk.Button(self.serial_frame, text="Stop", command=self.stop_record).grid(row=3, column=1)
 
+        self.sim_inject_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            self.serial_frame,
+            text="Bật gửi dữ liệu mô phỏng (Sim Inject)",
+            variable=self.sim_inject_var,
+        ).grid(row=4, column=0, columnspan=3, sticky='w', padx=5, pady=10)
+
         # Trạng thái ở tab Serial
         self.state_text = tk.StringVar(value="State: --")
-        ttk.Label(self.serial_frame, textvariable=self.state_text, font=('Arial', 12)).grid(row=2, column=0, columnspan=4)
+        ttk.Label(self.serial_frame, textvariable=self.state_text, font=('Arial', 12)).grid(row=2, column=0, columnspan=5)
+
+    def refresh_serial_ports(self):
+        self.combo_port['values'] = self.get_serial_ports()
 
     def start_record(self):
         self.recording = True
@@ -371,67 +385,71 @@ class RobotTelemetryUI:
 
     def serial_reader(self):
         rx_buf = bytearray()
-        in_packet = False
+        overflowed = False
         while self.running:
             if self.serial_port and self.serial_port.is_open:
                 try:
                     data = self.serial_port.read(1024)
                     for byte in data:
-                        if not in_packet and byte == 0x00:
-                            in_packet = True
-                            rx_buf = bytearray()
-                        elif in_packet and byte == 0x00:
-                            if len(rx_buf) > 0:
+                        if byte == 0x00:
+                            # Mọi byte 0x00 đều là ranh giới khung COBS -> tự đồng bộ lại nếu mất byte
+                            if len(rx_buf) > 0 and not overflowed:
                                 decoded = cobs_decode(rx_buf)
-                                if decoded and len(decoded) >= 3:
+                                if decoded and len(decoded) >= 5:
                                     msg_type = decoded[0]
                                     pkt_len = decoded[1] | (decoded[2] << 8)
                                     if len(decoded) >= 3 + pkt_len + 2:
-                                        recv_crc = struct.unpack('<H', decoded[3+pkt_len:3+pkt_len+2])[0]
-                                        calc_crc = crc16_ccitt(decoded[:3+pkt_len])
+                                        recv_crc = struct.unpack('<H', decoded[3 + pkt_len:3 + pkt_len + 2])[0]
+                                        calc_crc = crc16_ccitt(decoded[:3 + pkt_len])
                                         if recv_crc == calc_crc:
                                             if msg_type == TELEMETRY_TYPE:
-                                                self.process_telemetry(decoded[3:3+pkt_len])
-                                            elif msg_type == 0x04: 
-                                                self.process_param_response(decoded[3:3+pkt_len])
-                            in_packet = False
-                        elif in_packet:
-                            rx_buf.append(byte)
-                except Exception as e:
+                                                self.process_telemetry(decoded[3:3 + pkt_len])
+                                            elif msg_type == 0x04:
+                                                self.process_param_response(decoded[3:3 + pkt_len])
+                            rx_buf = bytearray()
+                            overflowed = False
+                        else:
+                            if len(rx_buf) < 512:
+                                rx_buf.append(byte)
+                            else:
+                                overflowed = True
+                except Exception:
                     pass
             time.sleep(0.001)
 
     def process_telemetry(self, payload):
-        if len(payload) < 46: return
+        if len(payload) < 46:
+            return
         ts = struct.unpack('<I', payload[0:4])[0]
-        dist = struct.unpack('<5H', payload[4:4+10])
-        line = struct.unpack('<4H', payload[14:14+8])
+        dist = struct.unpack('<5H', payload[4:4 + 10])
+        line = struct.unpack('<4H', payload[14:14 + 8])
         enemy_angle = struct.unpack('<f', payload[22:26])[0]
         v_e = struct.unpack('<f', payload[26:30])[0]
         v_0 = struct.unpack('<f', payload[30:34])[0]
         state = payload[42]
         flags = payload[43]
-        
-        # Dữ liệu TCRT Detect chưa có trong Telemetry struct cũ, 
-        # Tạm lấy line[0] làm minh hoạ, nếu firmware bạn thêm tcrt_detect thì thay vào đây
-        tcrt_detect_val = line[0] 
 
+        # Dữ liệu TCRT Detect chưa có trong Telemetry struct
+        tcrt_detect_val = line[0]
 
-        if len(self.telemetry_data['timestamp']) > self.max_points:
-            self.telemetry_data['timestamp'] = self.telemetry_data['timestamp'][-self.max_points:]
-            self.telemetry_data['enemy_angle'] = self.telemetry_data['enemy_angle'][-self.max_points:]
-
-        state_names = ["IDLE","INIT_DELAY","STRIKE","FLANK_FRONT","FLANK_SIDE","FLANK_REAR",
-                       "ATK_LIFT","FEINT","DELAY_RUSH","LOCK","STALEMATE_BRAKE",
-                       "ANTI_PUSH","SIDE_GUARD","REAR_GUARD","EDGE_AVOID","ANTI_LIFT",
-                       "LAST_STAND","RECOVER","SEARCH","CALIBRATION"]
+        # Khớp 1-1 với enum RobotState trong Config.h (17 trạng thái: 0..16)
+        state_names = [
+            "IDLE", "INIT_DELAY",
+            "ATK_FIRST_FLANK",
+            "ATK_STRIKE", "ATK_LIFT",
+            "ATK_DELAY_RUSH", "ATK_LOCK", "ATK_STALEMATE_BRAKE",
+            "DEF_ANTI_PUSH", "DEF_SIDE_GUARD", "DEF_REAR_GUARD",
+            "DEF_EDGE_AVOID", "DEF_ANTI_LIFT", "DEF_LAST_STAND",
+            "REC_RECOVER", "SEARCH_ENEMY",
+            "CALIBRATION",
+        ]
         state_str = state_names[state] if state < len(state_names) else f"UNK({state})"
 
-        # Gọi hàm update UI trên main thread
-        self.root.after(0, lambda: self.safe_update_ui(ts, enemy_angle, dist, line, v_e, state_str, tcrt_detect_val))
-        self.root.after(0, lambda: self.safe_update_ui(ts, enemy_angle, dist, line, v_e, v_0, state_str, tcrt_detect_val, flags))
-        if self.recording:
-            self.record_data.append([ts, dist[0], enemy_angle, v_e, state])
+        # Gọi hàm update UI an toàn trên main thread
+        self.root.after(
+            0,
+            lambda: self.safe_update_ui(ts, enemy_angle, dist, line, v_e, v_0, state, state_str, tcrt_detect_val, flags),
+        )
 
     def process_param_response(self, payload):
         for i in range(0, len(payload), 6):
@@ -453,11 +471,19 @@ class RobotTelemetryUI:
             var = tk.DoubleVar()
             entry = ttk.Entry(self.param_frame, textvariable=var, width=10)
             entry.grid(row=row, column=1, padx=5, pady=2)
-            btn = ttk.Button(self.param_frame, text="Gửi", command=lambda p=pid, v=var: self.send_param_set(p, v.get()))
+            btn = ttk.Button(self.param_frame, text="Gửi", command=lambda p=pid, v=var: self.on_send_param_click(p, v))
             btn.grid(row=row, column=2, padx=5)
             self.param_vars[pid] = var
             row += 1
         ttk.Button(self.param_frame, text="Yêu cầu đọc lại", command=self.send_param_get).grid(row=row, column=0, columnspan=3, pady=10)
+
+    def on_send_param_click(self, pid, var):
+        try:
+            val = var.get()
+        except tk.TclError:
+            messagebox.showerror("Lỗi", "Giá trị tham số không hợp lệ.")
+            return
+        self.send_param_set(pid, val)
 
 if __name__ == "__main__":
     root = tk.Tk()

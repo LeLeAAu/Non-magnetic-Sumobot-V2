@@ -18,8 +18,7 @@
 #endif
 
 
-static uint8_t tx_buffer[256];
-static uint8_t cobs_buffer[256];
+static uint8_t tx_packet[260];
 
 // Lịch sử cảm biến
 static uint16_t dist_history[5][3];
@@ -641,10 +640,14 @@ void send_telemetry(const SystemData &data, RobotState state) {
     frame[3 + payload_len + 1] = (crc >> 8) & 0xFF;
 
     size_t frame_len = 3 + payload_len + 2;
-    size_t cobs_len = cobs_encode(frame, frame_len, cobs_buffer);
-    Serial.write(0x00);
-    Serial.write(cobs_buffer, cobs_len);
-    Serial.write(0x00);
+    tx_packet[0] = 0x00;
+    size_t cobs_len = cobs_encode(frame, frame_len, tx_packet + 1);
+    tx_packet[1 + cobs_len] = 0x00;
+
+    if (serialMutex != NULL && xSemaphoreTake(serialMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        Serial.write(tx_packet, cobs_len + 2);
+        xSemaphoreGive(serialMutex);
+    }
 }
 
 
