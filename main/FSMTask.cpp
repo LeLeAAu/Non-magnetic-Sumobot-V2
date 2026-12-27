@@ -116,9 +116,9 @@ void TaskFSMCode(void * pvParameters) {
             // ƯU TIÊN 3: Gặp Edge
             else if (localData.edgeDetect && !should_ignore_edge) {
                 
-                // KIỂM TRA NGOẠI LỆ: Đang tấn công, bị chạm vạch đuôi, góc đối thủ chuẩn tâm (-10; +10) VÀ đối thủ phải ở trong STRIKE_DIST
+                // KIỂM TRA NGOẠI LỆ: Đang tấn công, mũi sạch (FL/FR > TH), góc đối thủ chuẩn tâm (-10; +10) VÀ đối thủ ở trong STRIKE_DIST
+                // (Bao gồm cả cửa sổ 20ms hold sau khi đuôi vừa trượt qua mép vạch trắng để không đá robot ra khỏi Anchor Brake)
                 bool is_pushed_to_edge = (currentState == STATE_ATK_STRIKE) && 
-                         (localData.line[2] <= TCRT_EDGE_TH || localData.line[3] <= TCRT_EDGE_TH) &&
                          (localData.line[0] > TCRT_EDGE_TH && localData.line[1] > TCRT_EDGE_TH) &&
                          (!localData.isTargetLost && localData.enemy_angle >= -10.0f && localData.enemy_angle <= 10.0f) &&
                          (localData.dist[0] < STRIKE_DIST);
@@ -388,6 +388,8 @@ void TaskFSMCode(void * pvParameters) {
                 
                 if (state_just_entered) {
                     clear_time = 0;
+                    last_esc_l = 0;
+                    last_esc_r = 0;
                 }
 
                 // 1. LIÊN TỤC CẬP NHẬT TRẠNG THÁI SENSOR ĐỂ NÉ VẠCH
@@ -424,7 +426,20 @@ void TaskFSMCode(void * pvParameters) {
                         else if (edge_FR) { esc_l = -PWM_MAX; esc_r = -PWM_HIGH; } 
                         else if (edge_BL) { esc_l = PWM_HIGH; esc_r = PWM_MAX; }   
                         else if (edge_BR) { esc_l = PWM_MAX; esc_r = PWM_HIGH; }   
-                        else { esc_l = -PWM_MAX; esc_r = -PWM_MAX; } 
+                        else {
+                            // Đang trong cửa sổ 20ms hold (edgeDetect=true nhưng 4 mắt đều false):
+                            // Giữ hướng né hợp lệ trước đó; tránh hardcode lùi full ga gây lao xuống vực khi đuôi vừa qua mép!
+                            if (last_esc_l != 0 || last_esc_r != 0) {
+                                esc_l = last_esc_l;
+                                esc_r = last_esc_r;
+                            } else if (localData.dist[0] < WARN_DIST) {
+                                esc_l = PWM_MAX;
+                                esc_r = PWM_MAX;
+                            } else {
+                                esc_l = 0;
+                                esc_r = 0;
+                            }
+                        } 
                     }
                     
                     last_esc_l = esc_l; // Ghi nhớ lại lực né cuối cùng
@@ -437,8 +452,9 @@ void TaskFSMCode(void * pvParameters) {
                     uint32_t time_since_clear = fsm_current_time - clear_time;
 
                     // PHẢN XẠ SÁT THỦ: Sạch vạch mà địch lù lù trước mặt -> Bỏ xoay, MÚC LUÔN!
-                    // (Sửa thành STRIKE thay vì DELAY_RUSH để chơi khô máu luôn)
+                    // Chủ động đẩy PWM_MAX ngay cả khi enterState() bị MIN_STT_TIME (50ms) trì hoãn để không giữ lệnh lùi cũ
                     if (localData.dist[0] < WARN_DIST) {
+                        driveBot(PWM_MAX, PWM_MAX);
                         enterState(STATE_ATK_STRIKE); 
                         DEBUG_PRINTLN(">>> EDGE CLEARED -> TARGET IN FRONT -> STRIKE!");
                         break;
