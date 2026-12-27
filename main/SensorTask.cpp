@@ -351,8 +351,19 @@ void TaskSensorCode(void * pvParameters) {
             pitch_down_start = 0;
         }
 
-        bool rollChange = fabsf(tempData.roll) > PITCH_TH;  // Nghiêng lật xe
+        // Lọc Debounce 80ms cho rollChange tương tự pitchUp/pitchDown (chống spike khi bị húc ngang)
+        static uint32_t roll_start = 0;
+        bool raw_rollChange = fabsf(tempData.roll) > PITCH_TH;
+        bool rollChange = false;
+        if (raw_rollChange) {
+            if (roll_start == 0) roll_start = current_time;
+            if (current_time - roll_start >= 80) rollChange = true;
+        } else {
+            roll_start = 0;
+        }
+
         bool isTipping = pitchUp || pitchDown || rollChange;
+        bool extremeTilt = (fabsf(tempData.pitch) > 35.0f) || (fabsf(tempData.roll) > 35.0f);
 
         // 3. LƯU Ý KỸ THUẬT:
         // Cảm biến TCRT phản ứng bằng vận tốc ánh sáng. Ngay khi mũi xe nảy lên 1ms, 
@@ -388,8 +399,10 @@ void TaskSensorCode(void * pvParameters) {
 
         tempData.liftedFront = pitchUp && (tempData.dist[0] < WARN_DIST) && (!tempData.liftDetected);
         tempData.liftedRear  = pitchDown && enemy_at_rear;
-        tempData.fallOut = (!tempData.liftDetected) && isTipping;
-        tempData.beingLifted = tempData.liftedFront;
+        tempData.beingLifted = tempData.liftedFront || tempData.liftedRear;
+        // Chỉ bật fallOut (LAST_STAND) khi nghiêng cực đoan (>35°) HOẶC nghiêng mà KHÔNG phải bị địch hớt gầm
+        // (tránh fallOut đè ưu tiên khiến STATE_DEF_ANTI_LIFT không bao giờ được kích hoạt)
+        tempData.fallOut = (!tempData.liftDetected) && (extremeTilt || (isTipping && !tempData.beingLifted));
 
         // THUẬT TOÁN NHẬN DIỆN VA CHẠM (IMPACT DETECTION)
         // 1. Chỉ lấy Vector 2D (Mặt phẳng XY), loại bỏ hoàn toàn nhiễu từ trọng lực trục Z
